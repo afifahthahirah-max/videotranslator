@@ -1,0 +1,556 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { 
+  Upload, 
+  Languages, 
+  Download, 
+  FileVideo, 
+  Loader2, 
+  CheckCircle2, 
+  AlertCircle,
+  Play,
+  Pause,
+  RefreshCw,
+  Settings,
+  Scissors,
+  Type as TypeIcon,
+  XCircle,
+  Edit3
+} from 'lucide-react';
+
+// --- API Configuration ---
+const apiKey = ""; 
+const MODEL_NAME = "gemini-2.5-flash-preview-09-2025";
+
+const App = () => {
+  const [videoFile, setVideoFile] = useState(null);
+  const [videoUrl, setVideoUrl] = useState(null);
+  const [targetLang, setTargetLang] = useState('English');
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [captions, setCaptions] = useState([]);
+  const [error, setError] = useState(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+
+  // Trimming Features: Start and End points
+  const [trimStart, setTrimStart] = useState(0);
+  const [trimEnd, setTrimEnd] = useState(0);
+
+  // New Text Style Settings (Stage 3)
+  const [fontSizeRatio, setFontSizeRatio] = useState(0.045); 
+  const [textYPos, setTextYPos] = useState(0.85); 
+  const [textColor, setTextColor] = useState('#ffffff');
+
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const requestRef = useRef(null);
+
+  // Handle video file selection
+  const handleFileChange = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      if (file.size > 35 * 1024 * 1024) {
+        setError("File size too large (Max 35MB).");
+        return;
+      }
+      resetApp();
+      setVideoFile(file);
+      setVideoUrl(URL.createObjectURL(file));
+      setError(null);
+    }
+  };
+
+  const resetApp = () => {
+    setVideoFile(null);
+    setVideoUrl(null);
+    setCaptions([]);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setTrimStart(0);
+    setTrimEnd(0);
+  };
+
+  // Initialize video metadata
+  const onMetadataLoaded = (e) => {
+    const dur = e.target.duration;
+    setDuration(dur);
+    setTrimStart(0);
+    setTrimEnd(dur);
+  };
+
+  // Render video frame and captions to canvas
+  const drawFrame = () => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas) return;
+
+    const ctx = canvas.getContext('2d');
+    
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth || 1280;
+      canvas.height = video.videoHeight || 720;
+    }
+
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    const now = video.currentTime;
+    setCurrentTime(now);
+
+    const activeCap = captions.find(c => now >= c.start && now <= c.end);
+    if (activeCap) {
+      const fontSize = Math.floor(canvas.height * fontSizeRatio);
+      ctx.font = `bold ${fontSize}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      
+      const lines = wrapText(ctx, activeCap.text, canvas.width * 0.85);
+      const lineHeight = fontSize * 1.2;
+      
+      ctx.fillStyle = textColor;
+      const totalHeight = lines.length * lineHeight;
+      const textBaseY = (canvas.height * textYPos) - (totalHeight / 2) + (lineHeight / 2);
+      
+      lines.forEach((line, index) => {
+        ctx.shadowColor = "rgba(0,0,0,0.8)";
+        ctx.shadowBlur = 6;
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "rgba(0,0,0,0.5)";
+        ctx.strokeText(line, canvas.width / 2, textBaseY + (index * lineHeight));
+        ctx.fillText(line, canvas.width / 2, textBaseY + (index * lineHeight));
+        ctx.shadowBlur = 0;
+      });
+    }
+
+    requestRef.current = requestAnimationFrame(drawFrame);
+  };
+
+  const wrapText = (ctx, text, maxWidth) => {
+    const words = text.split(' ');
+    const lines = [];
+    let currentLine = words[0];
+
+    for (let i = 1; i < words.length; i++) {
+      const word = words[i];
+      const width = ctx.measureText(currentLine + " " + word).width;
+      if (width < maxWidth) {
+        currentLine += " " + word;
+      } else {
+        lines.push(currentLine);
+        currentLine = word;
+      }
+    }
+    lines.push(currentLine);
+    return lines;
+  };
+
+  useEffect(() => {
+    if (isPlaying) {
+      requestRef.current = requestAnimationFrame(drawFrame);
+      if (videoRef.current && videoRef.current.currentTime >= trimEnd) {
+        videoRef.current.pause();
+        setIsPlaying(false);
+        videoRef.current.currentTime = trimStart;
+      }
+    } else {
+      cancelAnimationFrame(requestRef.current);
+      drawFrame();
+    }
+    return () => cancelAnimationFrame(requestRef.current);
+  }, [isPlaying, captions, videoUrl, fontSizeRatio, textYPos, trimStart, trimEnd]);
+
+  // AI Logic: Extraction and Translation
+  const processAI = async () => {
+    if (!videoFile) return;
+    setIsProcessing(true);
+    setError(null);
+
+    try {
+      const reader = new FileReader();
+      const base64Promise = new Promise((resolve) => {
+        reader.onload = () => resolve(reader.result.split(',')[1]);
+        reader.readAsDataURL(videoFile);
+      });
+      const base64Data = await base64Promise;
+
+      const prompt = `
+        Watch this video. 
+        Step 1: Extract all original scripts/captions.
+        Step 2: Translate them into ${targetLang}.
+        Return a JSON array of objects:
+        "start": (start time in seconds, number),
+        "end": (end time in seconds, number),
+        "text": (translated text in ${targetLang}).
+        Return ONLY the JSON.
+      `;
+
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{
+              parts: [
+                { text: prompt },
+                { inlineData: { mimeType: videoFile.type, data: base64Data } }
+              ]
+            }],
+            generationConfig: { responseMimeType: "application/json" }
+          })
+        }
+      );
+
+      if (!response.ok) throw new Error("AI failed to respond.");
+      const result = await response.json();
+      const rawJson = JSON.parse(result.candidates[0].content.parts[0].text);
+      setCaptions(rawJson);
+      if (videoRef.current) videoRef.current.currentTime = trimStart;
+    } catch (err) {
+      setError("AI Error: " + err.message);
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  // Export video based on trim range
+  const exportVideo = async () => {
+    if (!canvasRef.current || !videoRef.current) return;
+    setIsExporting(true);
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    
+    video.currentTime = trimStart;
+    video.pause();
+    setIsPlaying(false);
+
+    const stream = canvas.captureStream(30); 
+    
+    try {
+      const videoStream = video.captureStream ? video.captureStream() : (video.mozCaptureStream ? video.mozCaptureStream() : null);
+      if (videoStream) {
+        const audioTracks = videoStream.getAudioTracks();
+        if (audioTracks.length > 0) stream.addTrack(audioTracks[0]);
+      }
+    } catch (e) { console.warn("Audio mix failed."); }
+
+    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' });
+    const chunks = [];
+
+    recorder.ondataavailable = (e) => chunks.push(e.data);
+    recorder.onstop = () => {
+      const blob = new Blob(chunks, { type: 'video/webm' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `hanan_studio_remastered.webm`;
+      a.click();
+      setIsExporting(false);
+      video.pause();
+    };
+
+    recorder.start();
+    video.play();
+    setIsPlaying(true);
+
+    const monitor = setInterval(() => {
+      if (video.currentTime >= trimEnd || video.ended) {
+        recorder.stop();
+        video.pause();
+        setIsPlaying(false);
+        clearInterval(monitor);
+      }
+    }, 50);
+  };
+
+  const handleSeek = (time) => {
+    if (videoRef.current) {
+      videoRef.current.currentTime = time;
+      setCurrentTime(time);
+    }
+  };
+
+  const handleCaptionEdit = (index, newText) => {
+    const updated = [...captions];
+    updated[index].text = newText;
+    setCaptions(updated);
+  };
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 font-sans p-4 md:p-8 flex flex-col gap-8">
+      <div className="max-w-7xl mx-auto w-full flex flex-col gap-8">
+        
+        {/* Header Section */}
+        <header className="flex flex-col md:flex-row md:items-center justify-between gap-6">
+          <div>
+            <div className="flex items-center gap-3 mb-1">
+              <div className="bg-indigo-600 p-2 rounded-xl shadow-lg shadow-indigo-900/20">
+                <RefreshCw className="w-6 h-6 text-white" />
+              </div>
+              <h1 className="text-3xl font-black tracking-tighter text-white uppercase italic">Hanan Studio</h1>
+            </div>
+            <p className="text-zinc-500 text-sm font-medium">AI Video Remastering & Script Editing</p>
+          </div>
+
+          <div className="flex items-center bg-zinc-900 border border-zinc-800 p-1.5 rounded-2xl">
+            <button 
+              onClick={() => setTargetLang('English')}
+              className={`px-6 py-2 rounded-xl text-xs font-bold transition-all ${targetLang === 'English' ? 'bg-indigo-600 text-white shadow-lg' : 'text-zinc-500 hover:text-white'}`}
+            >
+              ENGLISH
+            </button>
+            <button 
+              onClick={() => setTargetLang('Malay')}
+              className={`px-6 py-2 rounded-xl text-xs font-bold transition-all ${targetLang === 'Malay' ? 'bg-indigo-600 text-white shadow-lg' : 'text-zinc-500 hover:text-white'}`}
+            >
+              MALAY
+            </button>
+          </div>
+        </header>
+
+        {/* Step 1: Upload Module (Always at the top) */}
+        <section className="bg-zinc-900 border border-zinc-800 p-6 rounded-[2.5rem] shadow-xl flex flex-col md:flex-row items-center gap-6">
+          <div className="flex-1 w-full">
+            <label className="group relative flex flex-col items-center justify-center w-full h-32 border-2 border-dashed border-zinc-800 rounded-3xl cursor-pointer hover:bg-zinc-800/50 hover:border-indigo-500/50 transition-all duration-500">
+              {videoFile ? (
+                <div className="text-center p-4 flex flex-col items-center gap-2">
+                  <div className="flex items-center gap-3">
+                    <CheckCircle2 className="w-10 h-10 text-indigo-500" />
+                    <p className="text-sm font-black text-white truncate max-w-[300px]">{videoFile.name}</p>
+                  </div>
+                  <span className="text-[10px] font-bold text-indigo-400 uppercase tracking-widest mt-1">Click to Change Video</span>
+                </div>
+              ) : (
+                <div className="text-center p-4 flex items-center gap-4">
+                  <Upload className="w-8 h-8 text-zinc-800 group-hover:text-indigo-500 transition-colors" />
+                  <p className="text-sm font-black text-zinc-500 uppercase">Upload Source Video</p>
+                </div>
+              )}
+              <input type="file" className="hidden" accept="video/*" onChange={handleFileChange} />
+            </label>
+          </div>
+          <button
+            disabled={!videoFile || isProcessing || isExporting}
+            onClick={processAI}
+            className="h-32 px-10 bg-indigo-600 hover:bg-indigo-500 rounded-3xl font-black text-sm flex items-center justify-center gap-3 transition-all shadow-2xl shadow-indigo-950/50 disabled:opacity-20 active:scale-95 whitespace-nowrap"
+          >
+            {isProcessing ? <><Loader2 className="w-4 h-4 animate-spin" /> PROCESSING...</> : <>EXTRACT & TRANSLATE</>}
+          </button>
+        </section>
+
+        {error && (
+          <div className="p-5 bg-red-950/30 border border-red-500/30 rounded-[1.5rem] flex items-start gap-4 text-red-400">
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+            <p className="text-sm font-bold leading-relaxed">{error}</p>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+          <div className="lg:col-span-8 flex flex-col gap-6">
+            
+            {/* Player Preview */}
+            <div className="relative rounded-[2.5rem] overflow-hidden border border-zinc-800 bg-black shadow-2xl aspect-video ring-1 ring-white/5">
+              <video 
+                ref={videoRef} 
+                src={videoUrl} 
+                className="hidden" 
+                onLoadedMetadata={onMetadataLoaded}
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+              />
+              <canvas 
+                ref={canvasRef} 
+                className="w-full h-full object-contain cursor-pointer" 
+                onClick={() => videoUrl && (isPlaying ? videoRef.current.pause() : videoRef.current.play())} 
+              />
+
+              {!videoUrl && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center text-zinc-700">
+                  <FileVideo className="w-20 h-20 opacity-5 mb-4" />
+                  <p className="text-[10px] font-black uppercase tracking-[0.3em] opacity-30">Waiting for Video Upload</p>
+                </div>
+              )}
+
+              {isExporting && (
+                <div className="absolute inset-0 bg-indigo-950/95 backdrop-blur-xl flex flex-col items-center justify-center text-center p-12 z-50">
+                  <RefreshCw className="w-16 h-16 animate-spin text-white opacity-20 mb-4" />
+                  <h3 className="text-2xl font-black text-white uppercase italic">Exporting Your Selection...</h3>
+                  <p className="text-indigo-200/60 text-xs mt-2 italic">Recording. Please stay on this page.</p>
+                </div>
+              )}
+            </div>
+
+            {/* Range Trimmer & Controls */}
+            <div className="bg-zinc-900 border border-zinc-800 p-8 rounded-[2rem] flex flex-col gap-8 shadow-xl">
+              <div className="flex items-center gap-6">
+                <button 
+                  disabled={!videoUrl || isExporting}
+                  onClick={() => isPlaying ? videoRef.current.pause() : videoRef.current.play()}
+                  className="w-14 h-14 flex items-center justify-center bg-white text-black hover:bg-neutral-200 rounded-full transition-all active:scale-90 disabled:opacity-20"
+                >
+                  {isPlaying ? <Pause className="w-6 h-6 fill-current" /> : <Play className="w-6 h-6 fill-current translate-x-1" />}
+                </button>
+                <div className="flex-1 space-y-2">
+                  <div className="flex justify-between items-end">
+                    <span className="text-[10px] font-black text-zinc-600 uppercase tracking-widest">Master Timeline</span>
+                    <span className="text-md font-mono font-bold text-indigo-400">
+                      {currentTime.toFixed(2)}s <span className="text-zinc-700 text-sm">/ {duration.toFixed(2)}s</span>
+                    </span>
+                  </div>
+                  <input 
+                    type="range" min="0" max={duration || 0} step="0.01" value={currentTime}
+                    onChange={(e) => handleSeek(parseFloat(e.target.value))}
+                    className="w-full accent-indigo-500 bg-zinc-800 h-1.5 rounded-lg appearance-none cursor-pointer"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-4 pt-4 border-t border-zinc-800">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[11px] font-black text-zinc-500 uppercase tracking-[0.2em] flex items-center gap-2">
+                    <Scissors className="w-4 h-4 text-indigo-500" /> Range Trimmer
+                  </h3>
+                  <div className="flex gap-4 text-[11px] font-mono font-bold">
+                    <span className="text-emerald-400 bg-emerald-400/10 px-2 py-0.5 rounded">START: {trimStart.toFixed(1)}s</span>
+                    <span className="text-red-400 bg-red-400/10 px-2 py-0.5 rounded">END: {trimEnd.toFixed(1)}s</span>
+                  </div>
+                </div>
+
+                <div className="relative h-12 flex items-center bg-zinc-950/50 rounded-xl px-2">
+                  <div className="absolute left-2 right-2 h-2 bg-zinc-800 rounded-full"></div>
+                  <div 
+                    className="absolute h-2 bg-indigo-500 rounded-full"
+                    style={{ 
+                      left: `${(trimStart / duration) * 100}%`, 
+                      width: `${((trimEnd - trimStart) / duration) * 100}%` 
+                    }}
+                  ></div>
+                  <input 
+                    type="range" min="0" max={duration || 0} step="0.1" value={trimStart}
+                    onChange={(e) => {
+                      const val = Math.min(parseFloat(e.target.value), trimEnd - 0.1);
+                      setTrimStart(val);
+                      handleSeek(val);
+                    }}
+                    className="absolute w-full pointer-events-none appearance-none bg-transparent trimmer-handle z-20"
+                  />
+                  <input 
+                    type="range" min="0" max={duration || 0} step="0.1" value={trimEnd}
+                    onChange={(e) => {
+                      const val = Math.max(parseFloat(e.target.value), trimStart + 0.1);
+                      setTrimEnd(val);
+                      handleSeek(val);
+                    }}
+                    className="absolute w-full pointer-events-none appearance-none bg-transparent trimmer-handle z-10"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Step 3: Text Style Settings (Below Video) */}
+            <div className="bg-zinc-900/50 border border-zinc-800 p-8 rounded-[2.5rem] space-y-6">
+              <h3 className="text-[11px] font-black text-zinc-500 uppercase tracking-[0.2em] flex items-center gap-2">
+                <Settings className="w-4 h-4 text-emerald-500" /> New Text Style Settings
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-10">
+                <div className="space-y-4">
+                  <div className="flex justify-between text-[10px] font-bold text-zinc-400 uppercase tracking-widest">
+                    <span>Text Size</span>
+                    <span>{Math.round(fontSizeRatio * 1000)}%</span>
+                  </div>
+                  <input type="range" min="0.02" max="0.12" step="0.005" value={fontSizeRatio} onChange={(e) => setFontSizeRatio(parseFloat(e.target.value))} className="w-full accent-emerald-500 bg-zinc-800 h-1.5 rounded-lg appearance-none cursor-pointer" />
+                </div>
+                <div className="space-y-4">
+                  <div className="flex justify-between text-[10px] font-bold text-zinc-400 uppercase tracking-widest">
+                    <span>Vertical Position</span>
+                    <span>{Math.round(textYPos * 100)}%</span>
+                  </div>
+                  <input type="range" min="0.05" max="0.95" step="0.01" value={textYPos} onChange={(e) => setTextYPos(parseFloat(e.target.value))} className="w-full accent-emerald-500 bg-zinc-800 h-1.5 rounded-lg appearance-none cursor-pointer" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Right Sidebar: Editable Review Script */}
+          <div className="lg:col-span-4 flex flex-col">
+            <div className="bg-zinc-900 border border-zinc-800 p-8 rounded-[2.5rem] flex-1 min-h-[600px] flex flex-col shadow-xl">
+              <div className="flex items-center justify-between mb-8">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-[11px] font-black text-zinc-600 uppercase tracking-[0.2em]">Review Script</h2>
+                  <Edit3 className="w-3 h-3 text-zinc-500" />
+                </div>
+                {captions.length > 0 && <span className="text-[9px] bg-indigo-600/20 text-indigo-400 px-3 py-1 rounded-full font-black">{captions.length} LINES</span>}
+              </div>
+              
+              <div className="flex-1 overflow-y-auto space-y-4 custom-scrollbar pr-2">
+                {captions.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center opacity-10 text-center px-10 py-20">
+                    <TypeIcon className="w-16 h-16 mb-4" />
+                    <p className="text-[10px] font-black uppercase tracking-widest">No Translation Data Yet</p>
+                  </div>
+                ) : (
+                  captions.map((cap, i) => (
+                    <div 
+                      key={i} 
+                      className={`p-5 rounded-3xl border transition-all duration-300 relative ${
+                        currentTime >= cap.start && currentTime <= cap.end 
+                        ? 'bg-indigo-600 border-indigo-400 shadow-xl shadow-indigo-950/50 scale-[1.03]' 
+                        : 'bg-zinc-800/30 border-zinc-800 hover:border-zinc-700'
+                      }`}
+                    >
+                      <button 
+                        onClick={() => handleSeek(cap.start)}
+                        className={`text-[9px] font-mono font-black block mb-2 text-left w-full ${currentTime >= cap.start && currentTime <= cap.end ? 'text-indigo-200' : 'text-neutral-500'}`}
+                      >
+                        {cap.start.toFixed(1)}s — {cap.end.toFixed(1)}s
+                      </button>
+                      <textarea
+                        value={cap.text}
+                        onChange={(e) => handleCaptionEdit(i, e.target.value)}
+                        className={`w-full bg-transparent border-none resize-none text-xs font-bold leading-relaxed focus:ring-0 p-0 ${currentTime >= cap.start && currentTime <= cap.end ? 'text-white' : 'text-zinc-400'}`}
+                        rows={2}
+                      />
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Final Save Button */}
+        <footer className="mt-4 mb-10 flex justify-center">
+          <button
+            disabled={!captions.length || isExporting || !videoUrl}
+            onClick={exportVideo}
+            className="w-full max-w-2xl bg-emerald-600 hover:bg-emerald-500 text-white py-6 rounded-3xl font-black text-sm flex items-center justify-center gap-3 shadow-2xl shadow-emerald-950/40 disabled:opacity-30 transition-all active:scale-95"
+          >
+            <Download className="w-5 h-5" /> SAVE REMASTERED VIDEO
+          </button>
+        </footer>
+      </div>
+
+      <style>
+        {`
+          .custom-scrollbar::-webkit-scrollbar { width: 4px; }
+          .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+          .custom-scrollbar::-webkit-scrollbar-thumb { background: #27272a; border-radius: 10px; }
+          .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #3f3f46; }
+
+          .trimmer-handle { pointer-events: none; }
+          .trimmer-handle::-webkit-slider-thumb {
+            pointer-events: auto;
+            appearance: none;
+            width: 14px;
+            height: 24px;
+            background: white;
+            border-radius: 4px;
+            cursor: ew-resize;
+            border: 2px solid #6366f1;
+          }
+        `}
+      </style>
+    </div>
+  );
+};
+
+export default App;
